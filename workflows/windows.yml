@@ -1,0 +1,18 @@
+name: Windows exe
+on:
+  push:
+    branches: [windows]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pyinstaller "PyQt6>=6.10" "PyQt6-WebEngine>=6.10"
+      - run: pyinstaller --onefile --windowed --name Lumen lumen_windows.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Lumen-windows
+          path: dist/Lumen.exe
