@@ -1,4 +1,6 @@
+using System.Drawing.Drawing2D;
 using System.Net.Http.Json;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -20,9 +22,20 @@ class Browser : Form
 {
     const string Home = "https://www.google.com/";
     static readonly string Data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LumenWebView2");
-    readonly TabControl tabs = new() { Dock = DockStyle.Fill, Padding = new Point(14, 6) };
-    readonly ToolStrip bar = new() { GripStyle = ToolStripGripStyle.Hidden, Padding = new Padding(6), ForeColor = Color.White };
-    readonly ToolStripTextBox address = new() { AutoSize = false, Width = 600 };
+    static readonly Color Frame = Color.FromArgb(24, 25, 28), Surface = Color.FromArgb(43, 45, 49), Ink = Color.FromArgb(232, 234, 237);
+    readonly FlowLayoutPanel strip = new() { Dock = DockStyle.Top, Height = 44, WrapContents = false, AutoScroll = false, BackColor = Frame, Padding = new Padding(8, 8, 8, 0) };
+    readonly TableLayoutPanel bar = new() { Dock = DockStyle.Top, Height = 54, ColumnCount = 7, BackColor = Surface, Padding = new Padding(8) };
+    readonly Panel content = new() { Dock = DockStyle.Fill, BackColor = Frame };
+    readonly TextBox address = new() { BorderStyle = BorderStyle.None, BackColor = Frame, ForeColor = Ink, Dock = DockStyle.Fill, PlaceholderText = "Search Google or type an address" };
+    readonly List<(Button Head, WebView2 View)> tabs = new();
+    WebView2 View;
+    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        int dark = 1;
+        DwmSetWindowAttribute(Handle, 20, ref dark, sizeof(int));
+    }
     readonly HttpClient http = new();
     CoreWebView2Environment env;
 
@@ -30,14 +43,25 @@ class Browser : Form
     {
         Text = "Lumen"; Width = 1280; Height = 820; KeyPreview = true;
         Directory.CreateDirectory(Data);
-        Add("←", () => View?.GoBack()); Add("→", () => View?.GoForward()); Add("⟳", () => View?.Reload());
-        bar.Items.Add(address);
-        Add("✳ Overview", async () => await Overview());
-        Add("+", async () => await NewTab(Home));
+        Font = new Font("Segoe UI", 10.5f);
+        foreach (var width in new[] { 40, 40, 40 }) bar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, width));
+        bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        foreach (var width in new[] { 120, 40, 40 }) bar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, width));
+        bar.Controls.Add(Flat("←", () => View?.GoBack()), 0, 0);
+        bar.Controls.Add(Flat("→", () => View?.GoForward()), 1, 0);
+        bar.Controls.Add(Flat("⟳", () => View?.Reload()), 2, 0);
+        var box = new Panel { Dock = DockStyle.Fill, BackColor = Frame, Padding = new Padding(16, 8, 16, 0), Margin = new Padding(6, 0, 6, 0) };
+        box.Controls.Add(address);
+        box.Resize += (_, _) => Round(box, box.Height);
+        bar.Controls.Add(box, 3, 0);
+        bar.Controls.Add(Flat("✳ Overview", async () => await Overview(View)), 4, 0);
+        bar.Controls.Add(Flat("+", async () => await NewTab(Home)), 5, 0);
+        var menu = new ContextMenuStrip { BackColor = Surface, ForeColor = Ink, ShowImageMargin = false, RenderMode = ToolStripRenderMode.System };
         var menu = new ToolStripDropDownButton("⋮") { ForeColor = Color.White };
-        void Item(string text, Action act) => menu.DropDownItems.Add(text, null, (_, _) => act());
+        void Item(string text, Action act) => menu.Items.Add(text, null, (_, _) => act());
         Item("New private tab", async () => await NewTab(Home, true));
         Item("Close tab (Ctrl+W)", CloseTab);
+        Item("Automatic overviews on or off", () => { var on = Read("auto", "on") == "on"; Write("auto", on ? "off" : "on"); MessageBox.Show("Automatic overviews are " + (on ? "off" : "on")); });
         Item("Claude API key", () => SaveKey("claude"));
         Item("Gemini API key", () => SaveKey("gemini"));
         Item("Use Claude", () => Write("provider", "claude"));
@@ -45,20 +69,21 @@ class Browser : Form
         foreach (var (name, hex) in new[] { ("Clay", "#d9714f"), ("Ocean", "#1e6fd9"), ("Forest", "#2e8b57"), ("Grape", "#7b4fd6"),
             ("Rose", "#e0527e"), ("Sunset", "#f07b2c"), ("Midnight", "#5661b3"), ("Gold", "#c99a14"), ("Teal", "#139c9c"), ("Crimson", "#c42b3a") })
             Item("Theme: " + name, () => { Write("theme", hex); Tint(); });
-        bar.Items.Add(menu);
-        Controls.Add(tabs); Controls.Add(bar);
-        Tint();
+        Button more = null;
+        more = Flat("⋮", () => menu.Show(more, new Point(0, more.Height)));
+        bar.Controls.Add(more, 6, 0);
+        Controls.Add(content); Controls.Add(bar); Controls.Add(strip);
+        BackColor = Frame;
 
         address.KeyDown += (_, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; Go(address.Text); } };
-        address.TextBox.MouseUp += (_, _) => { if (address.SelectionLength == 0) address.SelectAll(); };
-        tabs.SelectedIndexChanged += (_, _) => address.Text = View?.Source?.ToString() ?? "";
+        address.MouseUp += (_, _) => { if (address.SelectionLength == 0) address.SelectAll(); };
         KeyDown += async (_, e) =>
         {
             if (e.Control && e.KeyCode == Keys.T) await NewTab(Home);
             if (e.Control && e.KeyCode == Keys.W) CloseTab();
             if (e.Control && e.KeyCode == Keys.L) { address.Focus(); address.SelectAll(); }
         };
-        Resize += (_, _) => address.Width = Math.Max(200, ClientSize.Width - 320);
+        Resize += (_, _) => Layout_();
         Load += async (_, _) =>
         {
             try
@@ -70,31 +95,68 @@ class Browser : Form
         };
     }
 
-    WebView2 View => tabs.SelectedTab?.Controls[0] as WebView2;
+    Button Flat(string text, Action act)
+    {
+        var b = new Button { Text = text, Dock = DockStyle.Fill, FlatStyle = FlatStyle.Flat, ForeColor = Ink, Margin = Padding.Empty, TabStop = false };
+        b.FlatAppearance.BorderSize = 0;
+        b.FlatAppearance.MouseOverBackColor = Color.FromArgb(70, 72, 78);
+        b.Click += (_, _) => act();
+        return b;
+    }
 
-    void Add(string text, Action act) =>
-        bar.Items.Add(new ToolStripButton(text, null, (_, _) => act()) { ForeColor = Color.White });
+    static void Round(Control c, int diameter)
+    {
+        var d = Math.Max(2, Math.Min(diameter, c.Height));
+        using var path = new GraphicsPath();
+        path.AddArc(0, 0, d, d, 180, 90); path.AddArc(c.Width - d, 0, d, d, 270, 90);
+        path.AddArc(c.Width - d, c.Height - d, d, d, 0, 90); path.AddArc(0, c.Height - d, d, d, 90, 90);
+        path.CloseFigure();
+        c.Region = new Region(path);
+    }
+
+    void Layout_()
+    {
+        if (tabs.Count == 0) return;
+        var width = Math.Min(230, (strip.Width - 20) / tabs.Count - 4);
+        foreach (var t in tabs) { t.Head.Width = Math.Max(40, width); Round(t.Head, 20); }
+    }
+
+    void Select_(WebView2 view)
+    {
+        View = view;
+        view.BringToFront();
+        address.Text = view.Source?.ToString() ?? "";
+        Tint();
+    }
 
     void Tint()
     {
-        bar.BackColor = ColorTranslator.FromHtml(Read("theme", "#d9714f"));
+        var accent = ColorTranslator.FromHtml(Read("theme", "#d9714f"));
+        foreach (var t in tabs) t.Head.BackColor = t.View == View ? accent : Surface;
     }
 
     async Task<WebView2> NewTab(string url, bool isPrivate = false)
     {
-        var view = new WebView2 { Dock = DockStyle.Fill };
-        var page = new TabPage(isPrivate ? "🕶 Private" : "New tab");
-        page.Controls.Add(view);
-        tabs.TabPages.Add(page);
-        tabs.SelectedTab = page;
+        var view = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = Frame };
+        Button head = null;
+        head = Flat(isPrivate ? "🕶 Private" : "New tab", () => Select_(view));
+        head.Dock = DockStyle.None; head.Height = 36; head.AutoEllipsis = true; head.Margin = new Padding(0, 0, 4, 0);
+        head.MouseUp += (_, e) => { if (e.Button == MouseButtons.Middle) Remove(view); };
+        tabs.Add((head, view));
+        strip.Controls.Add(head);
+        content.Controls.Add(view);
+        Select_(view);
+        Layout_();
         var options = env.CreateCoreWebView2ControllerOptions();
         options.IsInPrivateModeEnabled = isPrivate;
         await view.EnsureCoreWebView2Async(env, options);
         var core = view.CoreWebView2;
+        core.Profile.PreferredColorScheme = CoreWebView2PreferredColorScheme.Dark;
+        core.NavigationCompleted += async (_, _) => { if (Read("auto", "on") == "on") await Overview(view, true); };
         core.DocumentTitleChanged += (_, _) =>
         {
             var t = core.DocumentTitle;
-            page.Text = (isPrivate ? "🕶 " : "") + (t.Length > 24 ? t[..24] : t);
+            head.Text = (isPrivate ? "🕶 " : "") + t;
         };
         core.SourceChanged += (_, _) => { if (View == view) address.Text = core.Source; };
         // Real pop-ups, so "Sign in with Google" can report back to the page
@@ -106,19 +168,24 @@ class Browser : Form
             e.Handled = true;
             wait.Complete();
         };
-        core.WindowCloseRequested += (_, _) => Remove(page);
+        core.WindowCloseRequested += (_, _) => Remove(view);
         if (url != null) core.Navigate(url);
         return view;
     }
 
-    void Remove(TabPage page)
+    void Remove(WebView2 view)
     {
-        tabs.TabPages.Remove(page);
-        page.Dispose();
-        if (tabs.TabCount == 0) Close();
+        var i = tabs.FindIndex(t => t.View == view);
+        if (i < 0) return;
+        var head = tabs[i].Head;
+        tabs.RemoveAt(i);
+        head.Dispose(); view.Dispose();
+        if (tabs.Count == 0) { Close(); return; }
+        if (View == view) Select_(tabs[Math.Min(i, tabs.Count - 1)].View);
+        Layout_();
     }
 
-    void CloseTab() { if (tabs.SelectedTab != null) Remove(tabs.SelectedTab); }
+    void CloseTab() { if (View != null) Remove(View); }
 
     void Go(string text)
     {
@@ -151,16 +218,15 @@ class Browser : Form
         Write("key-" + provider, Convert.ToBase64String(secret));
     }
 
-    async Task Overview()
+    async Task Overview(WebView2 view, bool automatic = false)
     {
-        var view = View;
         if (view?.CoreWebView2 == null) return;
         var source = view.Source;
         var query = source.Host == "www.google.com" ? HttpUtility.ParseQueryString(source.Query)["q"] : null;
-        if (query == null) { MessageBox.Show("Search for something first."); return; }
+        if (query == null || source.AbsolutePath != "/search") { if (!automatic) MessageBox.Show("Search for something first."); return; }
         var provider = Read("provider", "claude");
         var saved = Read("key-" + provider, "");
-        if (saved == "") { MessageBox.Show($"Add your {provider} key from the ⋮ menu."); return; }
+        if (saved == "") { await Card(view, $"Add your {provider} key from the ⋮ menu."); return; }
         await Card(view, "Thinking…");
         string answer;
         try
