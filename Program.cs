@@ -18,7 +18,7 @@ static class Program
     }
 }
 
-class Browser : Form
+partial class Browser : Form
 {
     const string Home = "https://www.google.com/";
     static readonly string Data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LumenWebView2");
@@ -45,15 +45,10 @@ class Browser : Form
         Icon = Icon.ExtractAssociatedIcon(Environment.ProcessPath);
         void Item(string text, Action act) => menu.Items.Add(text, null, (_, _) => act());
         Item("New private tab", async () => await NewTab(null, true));
-        Item("Close tab (Ctrl+W)", CloseTab);
-        Item("Automatic overviews on or off", () => { var on = Read("auto", "on") == "on"; Write("auto", on ? "off" : "on"); MessageBox.Show("Automatic overviews are " + (on ? "off" : "on")); });
-        Item("Claude API key", () => SaveKey("claude"));
-        Item("Gemini API key", () => SaveKey("gemini"));
-        Item("Use Claude", () => Write("provider", "claude"));
-        Item("Use Gemini", () => Write("provider", "gemini"));
-        foreach (var (name, hex) in new[] { ("Clay", "#d9714f"), ("Ocean", "#1e6fd9"), ("Forest", "#2e8b57"), ("Grape", "#7b4fd6"),
-            ("Rose", "#e0527e"), ("Sunset", "#f07b2c"), ("Midnight", "#5661b3"), ("Gold", "#c99a14"), ("Teal", "#139c9c"), ("Crimson", "#c42b3a") })
-            Item("Theme: " + name, () => { Write("theme", hex); Draw(); if (View?.Source.ToString() == "about:blank") ShowHome(View); });
+        Item("Bookmarks", () => ShowList("Bookmarks", Bookmarks()));
+        Item("History", () => ShowList("History", History()));
+        Item("Downloads", () => View?.CoreWebView2.OpenDefaultDownloadDialog());
+        Item("Settings", async () => await Settings());
         Controls.Add(content); Controls.Add(ui);
         BackColor = Frame;
         Load += async (_, _) =>
@@ -66,7 +61,9 @@ class Browser : Form
                 ui.CoreWebView2.WebMessageReceived += async (_, e) => await Command(e.TryGetWebMessageAsString());
                 ui.CoreWebView2.NavigationCompleted += (_, _) => Draw();
                 ui.NavigateToString(Bar);
+                Apply();
                 await NewTab(start);
+                if (Read("repo", "") != "") { await Sync(); Draw(); }
             }
             catch (Exception ex) { MessageBox.Show("Couldn't start the Edge engine: " + ex.Message); }
         };
@@ -88,6 +85,10 @@ class Browser : Form
             case "close": Remove(tabs[int.Parse(arg)].View); break;
             case "star": Star(); break;
             case "overview": await Overview(View); break;
+            case "share": if (View != null) Clipboard.SetText(View.Source.ToString()); break;
+            case "bookmarks": ShowList("Bookmarks", Bookmarks()); break;
+            case "history": ShowList("History", History()); break;
+            case "downloads": View?.CoreWebView2.OpenDefaultDownloadDialog(); break;
             case "menu": menu.Show(Cursor.Position, ToolStripDropDownDirection.AboveLeft); break;
         }
     }
@@ -111,6 +112,8 @@ class Browser : Form
         var state = new
         {
             accent = Read("theme", "#d9714f"),
+            tools = Read("tools", DefaultTools).Split(','),
+            vertical = Read("vertical", "off") == "on",
             url = url == "about:blank" ? "" : url,
             starred = Bookmarks().Any(m => m[1] == url),
             tabs = tabs.Select(t => new { title = (t.Private ? "🕶 " : "") + (t.View.CoreWebView2?.DocumentTitle ?? "New tab"), on = t.View == View, hidden = t.Private })
@@ -122,7 +125,7 @@ class Browser : Form
     {
         var accent = Read("theme", "#d9714f");
         var isPrivate = tabs.Any(t => t.View == view && t.Private);
-        var tiles = isPrivate ? "<p>Private tab. History and cookies aren't kept.</p>" : string.Concat(Bookmarks().Select(m =>
+        var tiles = isPrivate ? "<p>Private tab. History and cookies aren't kept.</p>" : string.Concat(Bookmarks().Concat(History().Where(h => !h[1].Contains("q=")).GroupBy(h => h[1]).OrderByDescending(g => g.Count()).Take(6).Select(g => g.First())).DistinctBy(m => m[1]).Select(m =>
             $"<a href='{HttpUtility.HtmlAttributeEncode(m[1])}'><img src='https://{HttpUtility.HtmlAttributeEncode(new Uri(m[1]).Host)}/favicon.ico' onerror='this.remove()'><span>{HttpUtility.HtmlEncode(m[0])}</span></a>"));
         view.CoreWebView2.NavigateToString($$"""
             <meta charset="utf-8"><title>{{(isPrivate ? "Private" : "Home")}}</title><style>
@@ -158,7 +161,9 @@ class Browser : Form
         .tab.on{background:var(--a)} .tab.hidden{border:1px solid #9b6ee8}
         .tab span{flex:1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
         button{border:0;background:none;color:var(--a);font-size:20px;min-width:40px;height:40px;border-radius:20px;cursor:pointer}
-        button:hover{background:#ffffff18} .tab button{color:#eee;font-size:14px;min-width:24px;height:24px}
+        button:hover{background:#ffffff18}
+        .v{display:flex;flex-direction:column-reverse;justify-content:flex-end;height:100vh} .v nav{height:auto;flex-wrap:wrap;padding:8px} .v input{flex:1 0 100%;order:-1}
+        .v #tabs{height:auto;flex:1;flex-direction:column;align-items:stretch;justify-content:flex-start;padding:8px;overflow:auto} .v .tab{flex:0 0 auto} .tab button{color:#eee;font-size:14px;min-width:24px;height:24px}
         input{flex:1;height:40px;border:0;outline:0;border-radius:20px;padding:0 20px;background:#35373c;color:#eee;font:15px Segoe UI}
         </style><div id="tabs"></div><nav></nav>
         <script>
@@ -170,10 +175,15 @@ class Browser : Form
         box.onfocus = () => setTimeout(() => box.select(), 0);
         box.onkeydown = e => { if (e.key === 'Enter') { send('go', box.value); box.blur(); } };
         const star = button('☆', 'star', 'Bookmark');
-        nav.append(button('‹','back','Back'), button('›','forward','Forward'), button('⟳','reload','Reload'), button('⌂','home','Home'),
-          box, star, button('✳','overview','AI overview'), button('＋','new','New tab'), button('⋯','menu','Menu'));
+        const make = { back: ['‹','back'], forward: ['›','forward'], reload: ['⟳','reload'], home: ['⌂','home'], overview: ['✳','overview'],
+          share: ['⤴','share'], bookmarks: ['☰','bookmarks'], history: ['◷','history'], downloads: ['⬇','downloads'], newtab: ['＋','new'] };
+        const item = t => t === 'star' ? star : button(make[t][0], make[t][1], t);
+        const more = button('⋯','menu','Menu');
         function draw(s) {
           document.documentElement.style.setProperty('--a', s.accent);
+          document.body.className = s.vertical ? 'v' : '';
+          const first = s.tools.filter(t => ['back','forward','reload','home'].includes(t)), last = s.tools.filter(t => !first.includes(t));
+          if (document.activeElement !== box) nav.replaceChildren(...first.map(item), box, ...last.map(item), more);
           if (document.activeElement !== box) box.value = s.url;
           star.textContent = s.starred ? '★' : '☆';
           document.getElementById('tabs').replaceChildren(...s.tabs.map((t, i) => {
@@ -196,7 +206,7 @@ class Browser : Form
         await view.EnsureCoreWebView2Async(env, options);
         var core = view.CoreWebView2;
         core.Profile.PreferredColorScheme = CoreWebView2PreferredColorScheme.Dark;
-        core.NavigationCompleted += async (_, _) => { if (!isPrivate && Read("auto", "on") == "on") await Overview(view, true); };
+        core.NavigationCompleted += async (_, _) => { if (!isPrivate) Record(core.DocumentTitle, core.Source); if (!isPrivate && Read("auto", "on") == "on") await Overview(view, true); };
         core.DocumentTitleChanged += (_, _) => Draw();
         core.SourceChanged += (_, _) => Draw();
         // Real pop-ups, so "Sign in with Google" can report back to the page
@@ -233,7 +243,7 @@ class Browser : Form
         if (text.Length == 0 || View?.CoreWebView2 == null) return;
         var url = text.Contains("://") ? text
             : text.Contains('.') && !text.Contains(' ') ? "https://" + text
-            : "https://www.google.com/search?udm=14&q=" + Uri.EscapeDataString(text);
+            : Engines.GetValueOrDefault(Read("engine", "Google"), Engines["Google"]) + Uri.EscapeDataString(text);
         try { View.CoreWebView2.Navigate(url); }
         catch (ArgumentException) { MessageBox.Show("That address doesn't look right."); }
     }
@@ -246,27 +256,16 @@ class Browser : Form
 
     static void Write(string name, string value) => File.WriteAllText(Path.Combine(Data, name + ".txt"), value);
 
-    // Keys are encrypted so only your Windows account can read them
-    void SaveKey(string provider)
-    {
-        using var box = new Form { Text = provider + " API key", Width = 420, Height = 140, StartPosition = FormStartPosition.CenterParent };
-        var input = new TextBox { Dock = DockStyle.Top, UseSystemPasswordChar = true };
-        var ok = new Button { Text = "Save", Dock = DockStyle.Bottom, DialogResult = DialogResult.OK };
-        box.Controls.Add(input); box.Controls.Add(ok); box.AcceptButton = ok;
-        if (box.ShowDialog(this) != DialogResult.OK || input.Text.Trim() == "") return;
-        var secret = ProtectedData.Protect(Encoding.UTF8.GetBytes(input.Text.Trim()), null, DataProtectionScope.CurrentUser);
-        Write("key-" + provider, Convert.ToBase64String(secret));
-    }
-
     async Task Overview(WebView2 view, bool automatic = false)
     {
         if (view?.CoreWebView2 == null) return;
         var source = view.Source;
-        var query = source.Host == "www.google.com" ? HttpUtility.ParseQueryString(source.Query)["q"] : null;
-        if (query == null || source.AbsolutePath != "/search") { if (!automatic) MessageBox.Show("Search for something first."); return; }
+        var query = Engines.Values.Any(u => new Uri(u).Host == source.Host) ? HttpUtility.ParseQueryString(source.Query)["q"] : null;
+        if (query == null) { if (!automatic) MessageBox.Show("Search for something first."); return; }
         var provider = Read("provider", "claude");
         var saved = Read("key-" + provider, "");
-        if (saved == "") { await Card(view, $"Add your {provider} key from the ⋮ menu."); return; }
+
+        if (saved == "") { await Card(view, $"Add your {provider} key in Settings."); return; }
         await Card(view, "Thinking…");
         string answer;
         try
