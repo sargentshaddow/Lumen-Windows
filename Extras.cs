@@ -89,7 +89,7 @@ partial class Browser
     {
         var vertical = Read("vertical", "off") == "on";
         ui.Dock = vertical ? DockStyle.Left : DockStyle.Bottom;
-        if (vertical) ui.Width = LogicalToDeviceUnits(250); else ui.Height = LogicalToDeviceUnits(108);
+        if (vertical) ui.Width = LogicalToDeviceUnits(Read("collapsed", "off") == "on" ? 64 : 250); else ui.Height = LogicalToDeviceUnits(108);
         Draw();
     }
 

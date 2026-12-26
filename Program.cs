@@ -48,6 +48,9 @@ partial class Browser : Form
         Item("Bookmarks", () => ShowList("Bookmarks", Bookmarks()));
         Item("History", () => ShowList("History", History()));
         Item("Downloads", () => View?.CoreWebView2.OpenDefaultDownloadDialog());
+        Item("Chrome Web Store", () => Go("https://chromewebstore.google.com/"));
+        Item("Install this extension", async () => await InstallFromStore());
+        Item("Extensions", async () => await Extensions());
         Item("Settings", async () => await Settings());
         Controls.Add(content); Controls.Add(ui);
         BackColor = Frame;
@@ -55,14 +58,15 @@ partial class Browser : Form
         {
             try
             {
-                env = await CoreWebView2Environment.CreateAsync(null, Data);
+                env = await CoreWebView2Environment.CreateAsync(null, Data, new CoreWebView2EnvironmentOptions { AreBrowserExtensionsEnabled = true });
                 ui.Height = LogicalToDeviceUnits(108);
                 await ui.EnsureCoreWebView2Async(env);
                 ui.CoreWebView2.WebMessageReceived += async (_, e) => await Command(e.TryGetWebMessageAsString());
                 ui.CoreWebView2.NavigationCompleted += (_, _) => Draw();
                 ui.NavigateToString(Bar);
                 Apply();
-                await NewTab(start);
+                await Restore(start);
+                FormClosing += (_, _) => SaveSession();
                 if (Read("repo", "") != "") { await Sync(); Draw(); }
             }
             catch (Exception ex) { MessageBox.Show("Couldn't start the Edge engine: " + ex.Message); }
@@ -89,6 +93,12 @@ partial class Browser : Form
             case "bookmarks": ShowList("Bookmarks", Bookmarks()); break;
             case "history": ShowList("History", History()); break;
             case "downloads": View?.CoreWebView2.OpenDefaultDownloadDialog(); break;
+            case "fold": Write("collapsed", Read("collapsed", "off") == "on" ? "off" : "on"); Apply(); break;
+            case "context": TabMenu(int.Parse(arg)); break;
+            case "move": MoveTab(arg); break;
+            case "fg": if (!folded.Remove(arg)) folded.Add(arg); Draw(); break;
+            case "reopen": await Reopen(); break;
+            case "next": if (tabs.Count > 0) Select_(tabs[(tabs.FindIndex(t => t.View == View) + 1) % tabs.Count].View); break;
             case "menu": menu.Show(Cursor.Position, ToolStripDropDownDirection.AboveLeft); break;
         }
     }
@@ -112,11 +122,12 @@ partial class Browser : Form
         var state = new
         {
             accent = Read("theme", "#d9714f"),
+            collapsed = Read("collapsed", "off") == "on",
             tools = Read("tools", DefaultTools).Split(','),
             vertical = Read("vertical", "off") == "on",
             url = url == "about:blank" ? "" : url,
             starred = Bookmarks().Any(m => m[1] == url),
-            tabs = tabs.Select(t => new { title = (t.Private ? "🕶 " : "") + (t.View.CoreWebView2?.DocumentTitle ?? "New tab"), on = t.View == View, hidden = t.Private })
+            tabs = tabs.Select(t => new { title = (t.Private ? "🕶 " : "") + TabName(t.View, t.Private), on = t.View == View, hidden = t.Private, group = Group(t.View), folded = folded.Contains(Group(t.View)), pin = pinned.Contains(t.View), muted = t.View.CoreWebView2?.IsMuted == true })
         };
         _ = ui.CoreWebView2.ExecuteScriptAsync($"draw({JsonSerializer.Serialize(state)})");
     }
@@ -148,6 +159,8 @@ partial class Browser : Form
     void Shortcut(object sender, KeyEventArgs e)
     {
         if (!e.Control) return;
+        if (e.Shift && e.KeyCode == Keys.T) { BeginInvoke(async () => await Reopen()); return; }
+        if (e.KeyCode == Keys.Tab) BeginInvoke(async () => await Command("next"));
         var cmd = e.KeyCode switch { Keys.T => "new", Keys.D => "star", _ => null };
         if (cmd != null) BeginInvoke(async () => await Command(cmd));
         if (e.KeyCode == Keys.W) BeginInvoke(CloseTab);
@@ -158,12 +171,14 @@ partial class Browser : Form
         :root{--a:#d9714f} body{margin:0;background:#202124;color:#eee;font:14px Segoe UI;overflow:hidden;user-select:none}
         #tabs,nav{display:flex;align-items:center;gap:6px;padding:0 14px} #tabs{height:48px} nav{height:56px}
         .tab{display:flex;flex:0 1 210px;min-width:0;align-items:center;background:#2f3135;border-radius:14px;padding:6px 8px 6px 14px}
-        .tab.on{background:var(--a)} .tab.hidden{border:1px solid #9b6ee8}
+        .tab.on{background:var(--a)} .tab.pin{flex:0 0 22px;justify-content:center}
+        .group{border-radius:10px;padding:5px 10px;white-space:nowrap;cursor:pointer;font-size:12px} .tab.hidden{border:1px solid #9b6ee8}
         .tab span{flex:1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
         button{border:0;background:none;color:var(--a);font-size:20px;min-width:40px;height:40px;border-radius:20px;cursor:pointer}
         button:hover{background:#ffffff18}
         .v{display:flex;flex-direction:column-reverse;justify-content:flex-end;height:100vh} .v nav{height:auto;flex-wrap:wrap;padding:8px} .v input{flex:1 0 100%;order:-1}
-        .v #tabs{height:auto;flex:1;flex-direction:column;align-items:stretch;justify-content:flex-start;padding:8px;overflow:auto} .v .tab{flex:0 0 auto} .tab button{color:#eee;font-size:14px;min-width:24px;height:24px}
+        .v #tabs{height:auto;flex:1;flex-direction:column;align-items:stretch;justify-content:flex-start;padding:8px;overflow:auto} .v .tab{flex:0 0 auto}
+        .c nav button:not(.fold),.c input,.c .tab button{display:none} .c .tab{justify-content:center;padding:10px 0} .c .tab span{flex:none} .tab button{color:#eee;font-size:14px;min-width:24px;height:24px}
         input{flex:1;height:40px;border:0;outline:0;border-radius:20px;padding:0 20px;background:#35373c;color:#eee;font:15px Segoe UI}
         </style><div id="tabs"></div><nav></nav>
         <script>
@@ -178,18 +193,30 @@ partial class Browser : Form
         const make = { back: ['‹','back'], forward: ['›','forward'], reload: ['⟳','reload'], home: ['⌂','home'], overview: ['✳','overview'],
           share: ['⤴','share'], bookmarks: ['☰','bookmarks'], history: ['◷','history'], downloads: ['⬇','downloads'], newtab: ['＋','new'] };
         const item = t => t === 'star' ? star : button(make[t][0], make[t][1], t);
-        const more = button('⋯','menu','Menu');
+        const more = button('⋯','menu','Menu'), fold = button('«','fold','Collapse tabs'); fold.className = 'fold';
         function draw(s) {
           document.documentElement.style.setProperty('--a', s.accent);
-          document.body.className = s.vertical ? 'v' : '';
+          document.body.className = s.vertical ? (s.collapsed ? 'v c' : 'v') : '';
+          fold.textContent = s.collapsed ? '»' : '«';
           const first = s.tools.filter(t => ['back','forward','reload','home'].includes(t)), last = s.tools.filter(t => !first.includes(t));
-          if (document.activeElement !== box) nav.replaceChildren(...first.map(item), box, ...last.map(item), more);
+          if (document.activeElement !== box) nav.replaceChildren(...(s.vertical ? [fold] : []), ...first.map(item), box, ...last.map(item), more);
           if (document.activeElement !== box) box.value = s.url;
           star.textContent = s.starred ? '★' : '☆';
-          document.getElementById('tabs').replaceChildren(...s.tabs.map((t, i) => {
+          let last = '';
+          document.getElementById('tabs').replaceChildren(...s.tabs.flatMap((t, i) => {
+            const out = [];
+            if (t.group && t.group !== last && !t.pin) { const g = document.createElement('div'); g.className = 'group'; g.textContent = t.group + (t.folded ? ' ▸' : ' ▾');
+              g.style.background = `hsl(${[...t.group].reduce((a, c) => a + c.charCodeAt(0) * 47, 0) % 360} 45% 40%)`; g.onclick = () => send('fg', t.group); out.push(g); }
+            if (!t.pin) last = t.group;
+            if (t.folded && !t.on && !t.pin) return out;
             const d = document.createElement('div'); d.className = 'tab' + (t.on ? ' on' : '') + (t.hidden ? ' hidden' : '');
-            const n = document.createElement('span'); n.textContent = t.title || 'New tab';
-            d.onclick = () => send('select', i); d.append(n, button('×', 'close', 'Close', i)); return d; }));
+            const n = document.createElement('span'); n.textContent = s.vertical && s.collapsed ? Array.from(t.title || 'N')[0] : t.title || 'New tab'; d.title = t.title;
+            d.onclick = () => send('select', i); d.oncontextmenu = e => { e.preventDefault(); send('context', i); };
+            d.draggable = true; d.ondragstart = e => e.dataTransfer.setData('text', i); d.ondragover = e => e.preventDefault();
+            d.ondrop = e => { e.preventDefault(); const from = e.dataTransfer.getData('text'); if (from !== '' && +from !== i) send('move', from + ',' + i); };
+            if (t.muted) n.textContent = '🔇 ' + n.textContent;
+            if (t.pin) { d.classList.add('pin'); n.textContent = Array.from(t.title || 'N')[0]; d.append(n); } else d.append(n, button('×', 'close', 'Close', i));
+            out.push(d); return out; }));
         }
         </script>
         """;
@@ -205,6 +232,8 @@ partial class Browser : Form
         options.IsInPrivateModeEnabled = isPrivate;
         await view.EnsureCoreWebView2Async(env, options);
         var core = view.CoreWebView2;
+        core.Settings.IsPasswordAutosaveEnabled = true;
+        core.Settings.IsGeneralAutofillEnabled = true;
         core.Profile.PreferredColorScheme = CoreWebView2PreferredColorScheme.Dark;
         core.NavigationCompleted += async (_, _) => { if (!isPrivate) Record(core.DocumentTitle, core.Source); if (!isPrivate && Read("auto", "on") == "on") await Overview(view, true); };
         core.DocumentTitleChanged += (_, _) => Draw();
@@ -228,6 +257,7 @@ partial class Browser : Form
     {
         var i = tabs.FindIndex(t => t.View == view);
         if (i < 0) return;
+        Forget(view, tabs[i].Private);
         tabs.RemoveAt(i);
         view.Dispose();
         if (tabs.Count == 0) { Close(); return; }
