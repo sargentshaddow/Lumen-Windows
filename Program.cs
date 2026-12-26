@@ -57,7 +57,6 @@ class Browser : Form
         bar.Controls.Add(Flat("✳ Overview", async () => await Overview(View)), 4, 0);
         bar.Controls.Add(Flat("+", async () => await NewTab(Home)), 5, 0);
         var menu = new ContextMenuStrip { BackColor = Surface, ForeColor = Ink, ShowImageMargin = false, RenderMode = ToolStripRenderMode.System };
-        var menu = new ToolStripDropDownButton("⋮") { ForeColor = Color.White };
         void Item(string text, Action act) => menu.Items.Add(text, null, (_, _) => act());
         Item("New private tab", async () => await NewTab(Home, true));
         Item("Close tab (Ctrl+W)", CloseTab);
