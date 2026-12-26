@@ -23,11 +23,10 @@ class Browser : Form
     const string Home = "https://www.google.com/";
     static readonly string Data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LumenWebView2");
     static readonly Color Frame = Color.FromArgb(24, 25, 28), Surface = Color.FromArgb(43, 45, 49), Ink = Color.FromArgb(232, 234, 237);
-    readonly FlowLayoutPanel strip = new() { Dock = DockStyle.Top, Height = 44, WrapContents = false, AutoScroll = false, BackColor = Frame, Padding = new Padding(8, 8, 8, 0) };
-    readonly TableLayoutPanel bar = new() { Dock = DockStyle.Top, Height = 54, ColumnCount = 7, BackColor = Surface, Padding = new Padding(8) };
+    readonly WebView2 ui = new() { Dock = DockStyle.Bottom, DefaultBackgroundColor = Frame };
     readonly Panel content = new() { Dock = DockStyle.Fill, BackColor = Frame };
-    readonly TextBox address = new() { BorderStyle = BorderStyle.None, BackColor = Frame, ForeColor = Ink, Dock = DockStyle.Fill, PlaceholderText = "Search Google or type an address" };
-    readonly List<(Button Head, WebView2 View)> tabs = new();
+    readonly List<(WebView2 View, bool Private)> tabs = new();
+    readonly ContextMenuStrip menu = new() { BackColor = Surface, ForeColor = Ink, ShowImageMargin = false, RenderMode = ToolStripRenderMode.System };
     WebView2 View;
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
     protected override void OnHandleCreated(EventArgs e)
@@ -43,22 +42,9 @@ class Browser : Form
     {
         Text = "Lumen"; Width = 1280; Height = 820; KeyPreview = true;
         Directory.CreateDirectory(Data);
-        Font = new Font("Segoe UI", 10.5f);
-        foreach (var width in new[] { 40, 40, 40 }) bar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, width));
-        bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        foreach (var width in new[] { 120, 40, 40 }) bar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, width));
-        bar.Controls.Add(Flat("←", () => View?.GoBack()), 0, 0);
-        bar.Controls.Add(Flat("→", () => View?.GoForward()), 1, 0);
-        bar.Controls.Add(Flat("⟳", () => View?.Reload()), 2, 0);
-        var box = new Panel { Dock = DockStyle.Fill, BackColor = Frame, Padding = new Padding(16, 8, 16, 0), Margin = new Padding(6, 0, 6, 0) };
-        box.Controls.Add(address);
-        box.Resize += (_, _) => Round(box, box.Height);
-        bar.Controls.Add(box, 3, 0);
-        bar.Controls.Add(Flat("✳ Overview", async () => await Overview(View)), 4, 0);
-        bar.Controls.Add(Flat("+", async () => await NewTab(Home)), 5, 0);
-        var menu = new ContextMenuStrip { BackColor = Surface, ForeColor = Ink, ShowImageMargin = false, RenderMode = ToolStripRenderMode.System };
+        Icon = Icon.ExtractAssociatedIcon(Environment.ProcessPath);
         void Item(string text, Action act) => menu.Items.Add(text, null, (_, _) => act());
-        Item("New private tab", async () => await NewTab(Home, true));
+        Item("New private tab", async () => await NewTab(null, true));
         Item("Close tab (Ctrl+W)", CloseTab);
         Item("Automatic overviews on or off", () => { var on = Read("auto", "on") == "on"; Write("auto", on ? "off" : "on"); MessageBox.Show("Automatic overviews are " + (on ? "off" : "on")); });
         Item("Claude API key", () => SaveKey("claude"));
@@ -67,108 +53,164 @@ class Browser : Form
         Item("Use Gemini", () => Write("provider", "gemini"));
         foreach (var (name, hex) in new[] { ("Clay", "#d9714f"), ("Ocean", "#1e6fd9"), ("Forest", "#2e8b57"), ("Grape", "#7b4fd6"),
             ("Rose", "#e0527e"), ("Sunset", "#f07b2c"), ("Midnight", "#5661b3"), ("Gold", "#c99a14"), ("Teal", "#139c9c"), ("Crimson", "#c42b3a") })
-            Item("Theme: " + name, () => { Write("theme", hex); Tint(); });
-        Button more = null;
-        more = Flat("⋮", () => menu.Show(more, new Point(0, more.Height)));
-        bar.Controls.Add(more, 6, 0);
-        Controls.Add(content); Controls.Add(bar); Controls.Add(strip);
+            Item("Theme: " + name, () => { Write("theme", hex); Draw(); if (View?.Source.ToString() == "about:blank") ShowHome(View); });
+        Controls.Add(content); Controls.Add(ui);
         BackColor = Frame;
-
-        address.KeyDown += (_, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; Go(address.Text); } };
-        address.MouseUp += (_, _) => { if (address.SelectionLength == 0) address.SelectAll(); };
-        KeyDown += async (_, e) =>
-        {
-            if (e.Control && e.KeyCode == Keys.T) await NewTab(Home);
-            if (e.Control && e.KeyCode == Keys.W) CloseTab();
-            if (e.Control && e.KeyCode == Keys.L) { address.Focus(); address.SelectAll(); }
-        };
-        Resize += (_, _) => Layout_();
         Load += async (_, _) =>
         {
             try
             {
                 env = await CoreWebView2Environment.CreateAsync(null, Data);
-                await NewTab(start ?? Home);
+                ui.Height = LogicalToDeviceUnits(108);
+                await ui.EnsureCoreWebView2Async(env);
+                ui.CoreWebView2.WebMessageReceived += async (_, e) => await Command(e.TryGetWebMessageAsString());
+                ui.CoreWebView2.NavigationCompleted += (_, _) => Draw();
+                ui.NavigateToString(Bar);
+                await NewTab(start);
             }
             catch (Exception ex) { MessageBox.Show("Couldn't start the Edge engine: " + ex.Message); }
         };
     }
 
-    Button Flat(string text, Action act)
+    async Task Command(string message)
     {
-        var b = new Button { Text = text, Dock = DockStyle.Fill, FlatStyle = FlatStyle.Flat, ForeColor = Ink, Margin = Padding.Empty, TabStop = false };
-        b.FlatAppearance.BorderSize = 0;
-        b.FlatAppearance.MouseOverBackColor = Color.FromArgb(70, 72, 78);
-        b.Click += (_, _) => act();
-        return b;
+        var parts = message.Split('|', 2);
+        var arg = parts.Length > 1 ? parts[1] : "";
+        switch (parts[0])
+        {
+            case "back": View?.GoBack(); break;
+            case "forward": View?.GoForward(); break;
+            case "reload": View?.Reload(); break;
+            case "home": if (View != null) ShowHome(View); break;
+            case "go": Go(arg); break;
+            case "new": await NewTab(null); break;
+            case "select": Select_(tabs[int.Parse(arg)].View); break;
+            case "close": Remove(tabs[int.Parse(arg)].View); break;
+            case "star": Star(); break;
+            case "overview": await Overview(View); break;
+            case "menu": menu.Show(Cursor.Position, ToolStripDropDownDirection.AboveLeft); break;
+        }
     }
 
-    static void Round(Control c, int diameter)
+    List<string[]> Bookmarks() => JsonSerializer.Deserialize<List<string[]>>(Read("bookmarks", "[]"));
+
+    void Star()
     {
-        var d = Math.Max(2, Math.Min(diameter, c.Height));
-        using var path = new GraphicsPath();
-        path.AddArc(0, 0, d, d, 180, 90); path.AddArc(c.Width - d, 0, d, d, 270, 90);
-        path.AddArc(c.Width - d, c.Height - d, d, d, 0, 90); path.AddArc(0, c.Height - d, d, d, 90, 90);
-        path.CloseFigure();
-        c.Region = new Region(path);
+        var url = View?.Source.ToString();
+        if (url == null || !url.StartsWith("http")) return;
+        var marks = Bookmarks();
+        if (marks.RemoveAll(m => m[1] == url) == 0) marks.Add(new[] { View.CoreWebView2.DocumentTitle, url });
+        Write("bookmarks", JsonSerializer.Serialize(marks));
+        Draw();
     }
 
-    void Layout_()
+    void Draw()
     {
-        if (tabs.Count == 0) return;
-        var width = Math.Min(230, (strip.Width - 20) / tabs.Count - 4);
-        foreach (var t in tabs) { t.Head.Width = Math.Max(40, width); Round(t.Head, 20); }
+        if (ui.CoreWebView2 == null) return;
+        var url = View?.Source?.ToString() ?? "";
+        var state = new
+        {
+            accent = Read("theme", "#d9714f"),
+            url = url == "about:blank" ? "" : url,
+            starred = Bookmarks().Any(m => m[1] == url),
+            tabs = tabs.Select(t => new { title = (t.Private ? "🕶 " : "") + (t.View.CoreWebView2?.DocumentTitle ?? "New tab"), on = t.View == View, hidden = t.Private })
+        };
+        _ = ui.CoreWebView2.ExecuteScriptAsync($"draw({JsonSerializer.Serialize(state)})");
+    }
+
+    void ShowHome(WebView2 view)
+    {
+        var accent = Read("theme", "#d9714f");
+        var isPrivate = tabs.Any(t => t.View == view && t.Private);
+        var tiles = isPrivate ? "<p>Private tab. History and cookies aren't kept.</p>" : string.Concat(Bookmarks().Select(m =>
+            $"<a href='{HttpUtility.HtmlAttributeEncode(m[1])}'><img src='https://{HttpUtility.HtmlAttributeEncode(new Uri(m[1]).Host)}/favicon.ico' onerror='this.remove()'><span>{HttpUtility.HtmlEncode(m[0])}</span></a>"));
+        view.CoreWebView2.NavigateToString($$"""
+            <meta charset="utf-8"><title>{{(isPrivate ? "Private" : "Home")}}</title><style>
+            body{margin:0;min-height:100vh;text-align:center;font-family:Segoe UI;color:#eee;background:linear-gradient({{(isPrivate ? "#2a174d" : accent + "55")}},#18191c 70%) #18191c}
+            h1{font:bold 48px Georgia;margin:12px} svg{margin-top:14vh} div{display:flex;flex-wrap:wrap;justify-content:center;gap:22px;max-width:640px;margin:30px auto}
+            a{width:92px;color:#eee;text-decoration:none;font-size:13px} img{width:32px;height:32px;padding:16px;border-radius:20px;background:#ffffff18}
+            span{display:block;margin-top:8px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}</style>
+            <svg width="80" height="80" viewBox="0 0 100 100"><path fill="{{accent}}" d="M50 4 C57 36 64 43 96 50 C64 57 57 64 50 96 C43 64 36 57 4 50 C36 43 43 36 50 4Z" stroke="{{accent}}" stroke-width="6" stroke-linejoin="round"/></svg>
+            <h1>Lumen</h1><div>{{tiles}}</div>
+            """);
     }
 
     void Select_(WebView2 view)
     {
         View = view;
         view.BringToFront();
-        address.Text = view.Source?.ToString() ?? "";
-        Tint();
+        Draw();
     }
 
-    void Tint()
+    void Shortcut(object sender, KeyEventArgs e)
     {
-        var accent = ColorTranslator.FromHtml(Read("theme", "#d9714f"));
-        foreach (var t in tabs) t.Head.BackColor = t.View == View ? accent : Surface;
+        if (!e.Control) return;
+        var cmd = e.KeyCode switch { Keys.T => "new", Keys.D => "star", _ => null };
+        if (cmd != null) BeginInvoke(async () => await Command(cmd));
+        if (e.KeyCode == Keys.W) BeginInvoke(CloseTab);
     }
+
+    const string Bar = """
+        <meta charset="utf-8"><style>
+        :root{--a:#d9714f} body{margin:0;background:#202124;color:#eee;font:14px Segoe UI;overflow:hidden;user-select:none}
+        #tabs,nav{display:flex;align-items:center;gap:6px;padding:0 14px} #tabs{height:48px} nav{height:56px}
+        .tab{display:flex;flex:0 1 210px;min-width:0;align-items:center;background:#2f3135;border-radius:14px;padding:6px 8px 6px 14px}
+        .tab.on{background:var(--a)} .tab.hidden{border:1px solid #9b6ee8}
+        .tab span{flex:1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+        button{border:0;background:none;color:var(--a);font-size:20px;min-width:40px;height:40px;border-radius:20px;cursor:pointer}
+        button:hover{background:#ffffff18} .tab button{color:#eee;font-size:14px;min-width:24px;height:24px}
+        input{flex:1;height:40px;border:0;outline:0;border-radius:20px;padding:0 20px;background:#35373c;color:#eee;font:15px Segoe UI}
+        </style><div id="tabs"></div><nav></nav>
+        <script>
+        const send = (c, a = '') => chrome.webview.postMessage(c + '|' + a);
+        const button = (text, cmd, tip, arg) => { const b = document.createElement('button'); b.textContent = text; b.title = tip;
+          b.onclick = e => { e.stopPropagation(); send(cmd, arg); }; return b; };
+        const nav = document.querySelector('nav'), box = document.createElement('input');
+        box.placeholder = 'Search or enter address';
+        box.onfocus = () => setTimeout(() => box.select(), 0);
+        box.onkeydown = e => { if (e.key === 'Enter') { send('go', box.value); box.blur(); } };
+        const star = button('☆', 'star', 'Bookmark');
+        nav.append(button('‹','back','Back'), button('›','forward','Forward'), button('⟳','reload','Reload'), button('⌂','home','Home'),
+          box, star, button('✳','overview','AI overview'), button('＋','new','New tab'), button('⋯','menu','Menu'));
+        function draw(s) {
+          document.documentElement.style.setProperty('--a', s.accent);
+          if (document.activeElement !== box) box.value = s.url;
+          star.textContent = s.starred ? '★' : '☆';
+          document.getElementById('tabs').replaceChildren(...s.tabs.map((t, i) => {
+            const d = document.createElement('div'); d.className = 'tab' + (t.on ? ' on' : '') + (t.hidden ? ' hidden' : '');
+            const n = document.createElement('span'); n.textContent = t.title || 'New tab';
+            d.onclick = () => send('select', i); d.append(n, button('×', 'close', 'Close', i)); return d; }));
+        }
+        </script>
+        """;
 
     async Task<WebView2> NewTab(string url, bool isPrivate = false)
     {
         var view = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = Frame };
-        Button head = null;
-        head = Flat(isPrivate ? "🕶 Private" : "New tab", () => Select_(view));
-        head.Dock = DockStyle.None; head.Height = 36; head.AutoEllipsis = true; head.Margin = new Padding(0, 0, 4, 0);
-        head.MouseUp += (_, e) => { if (e.Button == MouseButtons.Middle) Remove(view); };
-        tabs.Add((head, view));
-        strip.Controls.Add(head);
+        view.KeyDown += Shortcut;
+        tabs.Add((view, isPrivate));
         content.Controls.Add(view);
         Select_(view);
-        Layout_();
         var options = env.CreateCoreWebView2ControllerOptions();
         options.IsInPrivateModeEnabled = isPrivate;
         await view.EnsureCoreWebView2Async(env, options);
         var core = view.CoreWebView2;
         core.Profile.PreferredColorScheme = CoreWebView2PreferredColorScheme.Dark;
-        core.NavigationCompleted += async (_, _) => { if (Read("auto", "on") == "on") await Overview(view, true); };
-        core.DocumentTitleChanged += (_, _) =>
-        {
-            var t = core.DocumentTitle;
-            head.Text = (isPrivate ? "🕶 " : "") + t;
-        };
-        core.SourceChanged += (_, _) => { if (View == view) address.Text = core.Source; };
+        core.NavigationCompleted += async (_, _) => { if (!isPrivate && Read("auto", "on") == "on") await Overview(view, true); };
+        core.DocumentTitleChanged += (_, _) => Draw();
+        core.SourceChanged += (_, _) => Draw();
         // Real pop-ups, so "Sign in with Google" can report back to the page
         core.NewWindowRequested += async (_, e) =>
         {
             var wait = e.GetDeferral();
-            var popup = await NewTab(null, isPrivate);
+            var popup = await NewTab("about:blank", isPrivate);
             e.NewWindow = popup.CoreWebView2;
             e.Handled = true;
             wait.Complete();
         };
         core.WindowCloseRequested += (_, _) => Remove(view);
         if (url != null) core.Navigate(url);
+        else ShowHome(view);
         return view;
     }
 
@@ -176,12 +218,11 @@ class Browser : Form
     {
         var i = tabs.FindIndex(t => t.View == view);
         if (i < 0) return;
-        var head = tabs[i].Head;
         tabs.RemoveAt(i);
-        head.Dispose(); view.Dispose();
+        view.Dispose();
         if (tabs.Count == 0) { Close(); return; }
         if (View == view) Select_(tabs[Math.Min(i, tabs.Count - 1)].View);
-        Layout_();
+        else Draw();
     }
 
     void CloseTab() { if (View != null) Remove(View); }
@@ -231,7 +272,7 @@ class Browser : Form
         try
         {
             var key = Encoding.UTF8.GetString(ProtectedData.Unprotect(Convert.FromBase64String(saved), null, DataProtectionScope.CurrentUser));
-            var ask = "Give a search overview in under 100 words, plain text. Say if unsure. Query: " + query;
+            var ask = "Give a search overview in under 100 words, plain text with no markdown. Say if unsure. Query: " + query;
             var claude = provider == "claude";
             var request = new HttpRequestMessage(HttpMethod.Post, claude ? "https://api.anthropic.com/v1/messages"
                 : "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent");
@@ -260,8 +301,8 @@ class Browser : Form
     static Task Card(WebView2 view, string text) => view.CoreWebView2.ExecuteScriptAsync($$"""
         (() => { let c = document.getElementById('lumen');
           if (!c) { c = document.createElement('div'); c.id = 'lumen';
-            (document.getElementById('rcnt') || document.body).prepend(c); }
-          c.style.cssText = 'margin:16px;padding:16px;max-width:700px;border-radius:16px;white-space:pre-wrap;border:2px solid {{Read("theme", "#d9714f")}}';
+            (document.getElementById('center_col') || document.getElementById('rso') || document.body).prepend(c); }
+          c.style.cssText = 'margin:0 0 24px;padding:18px;border-radius:20px;line-height:1.5;background:#ffffff0c;white-space:pre-wrap;border:2px solid {{Read("theme", "#d9714f")}}';
           c.textContent = {{JsonSerializer.Serialize("✳ Overview\n" + text)}}; })()
         """);
 }
